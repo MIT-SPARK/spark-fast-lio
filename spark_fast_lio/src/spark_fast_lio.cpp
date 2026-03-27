@@ -1,6 +1,7 @@
 #include "spark_fast_lio.h"
 
 #include <cmath>
+#include <filesystem>
 #include <stdexcept>
 
 #include <omp.h>
@@ -20,7 +21,6 @@ SPARKFastLIO2::SPARKFastLIO2(const rclcpp::NodeOptions &options)
   xaxis_point_body_ << LIDAR_SP_LEN, 0.0, 0.0;
   xaxis_point_world_ << LIDAR_SP_LEN, 0.0, 0.0;
   g_base_            = Zero3d;
-  mean_acc_stopped_  = Zero3d;
   position_last_     = Zero3d;
   lidar_T_wrt_imu_   = Zero3d;
   lidar_R_wrt_imu_   = Eye3d;
@@ -59,10 +59,8 @@ SPARKFastLIO2::SPARKFastLIO2(const rclcpp::NodeOptions &options)
 
   enable_gravity_alignment_ =
       declare_parameter<bool>("gravity_alignment.enable_gravity_alignment", true);
-  acc_diff_thr_          = declare_parameter<double>("gravity_alignment.acc_diff_thr", 0.2);
-  num_moving_frames_thr_ = declare_parameter<int>("gravity_alignment.num_moving_frames_thr", 20);
-  num_gravity_measurements_thr_ =
-      declare_parameter<int>("gravity_alignment.num_gravity_measurements_thr", 20);
+  imu_collection_duration_s_ =
+      declare_parameter<double>("gravity_alignment.imu_collection_duration_s", 1.0);
 
   verbose_     = declare_parameter<bool>("verbose", false);
   pcl_verbose_ = declare_parameter<bool>("pcl_verbose", true);
@@ -85,19 +83,30 @@ SPARKFastLIO2::SPARKFastLIO2(const rclcpp::NodeOptions &options)
   auto g_vec = declare_parameter<std::vector<double>>("gravity_alignment.g_base", {0.0, 0.0, -1.0});
   g_base_ << g_vec[0], g_vec[1], g_vec[2];
 
+  auto heading_vec =
+      declare_parameter<std::vector<double>>("gravity_alignment.heading_lidar");
+  if (heading_vec.size() != 3) {
+    throw std::runtime_error("gravity_alignment.heading_lidar must be a 3-element vector");
+  }
+  heading_lidar_ << heading_vec[0], heading_vec[1], heading_vec[2];
+  if (heading_lidar_.norm() < 1e-6) {
+    throw std::runtime_error("gravity_alignment.heading_lidar must be non-zero");
+  }
+  heading_lidar_.normalize();
+
   rclcpp::QoS lidar_qos(rclcpp::KeepLast(10));
   lidar_qos.reliable();
   lidar_qos.durability_volatile();
-  sub_lidar_      = create_subscription<sensor_msgs::msg::PointCloud2>(
-      "lidar",
-      lidar_qos,
-      std::bind(&SPARKFastLIO2::standardLiDARCallback, this, std::placeholders::_1));
-
 #if defined(LIVOX_ROS_DRIVER_FOUND) && LIVOX_ROS_DRIVER_FOUND
   sub_lidar_livox_ = create_subscription<livox_ros_driver2::msg::CustomMsg>(
       "lidar",
       lidar_qos,
-      std::bind(&SPARKFastLIO2::livoxLidarCallback, this, std::placeholders::_1));
+      std::bind(&SPARKFastLIO2::livoxLiDARCallback, this, std::placeholders::_1));
+#else
+  sub_lidar_      = create_subscription<sensor_msgs::msg::PointCloud2>(
+      "lidar",
+      lidar_qos,
+      std::bind(&SPARKFastLIO2::standardLiDARCallback, this, std::placeholders::_1));
 #endif
   auto imu_qos = rclcpp::SensorDataQoS();
   sub_imu_ = create_subscription<sensor_msgs::msg::Imu>(
@@ -183,7 +192,15 @@ SPARKFastLIO2::SPARKFastLIO2(const rclcpp::NodeOptions &options)
                 "'point_filter_num_' instead.");
   }
 
+  cloud_pub_thread_ = std::thread(&SPARKFastLIO2::cloudPublishThreadFunc, this);
+
   RCLCPP_INFO(this->get_logger(), "SPARKFastLIO2 constructed");
+}
+
+SPARKFastLIO2::~SPARKFastLIO2() {
+  cloud_pub_exit_.store(true);
+  cloud_pub_cv_.notify_one();
+  if (cloud_pub_thread_.joinable()) cloud_pub_thread_.join();
 }
 
 // Outputs rotation matrix that aligns a to b, i.e., R such that R * g_a = g_b
@@ -363,6 +380,56 @@ void SPARKFastLIO2::pclPointIMUToBase(PointType const *const pi, PointType *cons
   po->intensity = pi->intensity;
 }
 
+// Overloaded transform helpers that use an explicit state (for the publishing thread)
+void SPARKFastLIO2::pclPointBodyToWorld(PointType const *const pi, PointType *const po,
+                                        const state_ikfom &state) {
+  V3D p_body(pi->x, pi->y, pi->z);
+  V3D p_global(state.rot * (state.offset_R_L_I * p_body + state.offset_T_L_I) + state.pos);
+
+  po->x         = p_global(0);
+  po->y         = p_global(1);
+  po->z         = p_global(2);
+  po->intensity = pi->intensity;
+}
+
+void SPARKFastLIO2::pclPointBodyLidarToIMU(PointType const *const pi, PointType *const po,
+                                           const state_ikfom &state) {
+  V3D p_body_lidar(pi->x, pi->y, pi->z);
+  V3D p_body_imu(state.offset_R_L_I * p_body_lidar + state.offset_T_L_I);
+
+  po->x         = p_body_imu(0);
+  po->y         = p_body_imu(1);
+  po->z         = p_body_imu(2);
+  po->intensity = pi->intensity;
+}
+
+void SPARKFastLIO2::pclPointIMUToLiDAR(PointType const *const pi, PointType *const po,
+                                       const state_ikfom &state) {
+  V3D p_body_imu(pi->x, pi->y, pi->z);
+  V3D p_body_lidar(state.offset_R_L_I.inverse() * (p_body_imu - state.offset_T_L_I));
+
+  po->x         = p_body_lidar(0);
+  po->y         = p_body_lidar(1);
+  po->z         = p_body_lidar(2);
+  po->intensity = pi->intensity;
+}
+
+void SPARKFastLIO2::pclPointIMUToBase(PointType const *const pi, PointType *const po,
+                                      const state_ikfom &state) {
+  // Replicate existing static-capture behavior for consistency
+  static const auto &offset_R_B_I = state.offset_R_L_I * lidar_R_wrt_base_.inverse();
+  static const auto &offset_T_B_I =
+      -1 * offset_R_B_I * lidar_T_wrt_base_ + state.offset_T_L_I;
+
+  V3D p_body_imu(pi->x, pi->y, pi->z);
+  V3D p_body_base(offset_R_B_I.inverse() * (p_body_imu - offset_T_B_I));
+
+  po->x         = p_body_base(0);
+  po->y         = p_body_base(1);
+  po->z         = p_body_base(2);
+  po->intensity = pi->intensity;
+}
+
 void SPARKFastLIO2::collectRemovedPoints() {
   PointVector points_history;
   ikd_tree_.acquire_removed_points(points_history);
@@ -388,14 +455,14 @@ void SPARKFastLIO2::standardLiDARCallback(const sensor_msgs::msg::PointCloud2 &m
   sig_buffer_.notify_all();
 }
 
-#if defined(LIVOXROS_DRIVER_FOUND) && LIVOX_ROS_DRIVER_FOUND
+#if defined(LIVOX_ROS_DRIVER_FOUND) && LIVOX_ROS_DRIVER_FOUND
 void SPARKFastLIO2::livoxLiDARCallback(
     const livox_ros_driver2::msg::CustomMsg::ConstSharedPtr msg) {
   static bool timediff_set_flg = false;
 
   std::lock_guard<std::mutex> lk(buffer_mutex_);
   scan_count_++;
-  rclcpp::Time msg_time = msg.header.stamp;
+  rclcpp::Time msg_time = msg->header.stamp;
 
   if (msg_time < last_lidar_timestamp_) {
     RCLCPP_ERROR(get_logger(), "Livox loopback, clearing buffers");
@@ -411,9 +478,9 @@ void SPARKFastLIO2::livoxLiDARCallback(
                            << ", lidar header time: " << last_lidar_timestamp_.nanoseconds());
   }
 
-  if (time_sync_en_ && !timediff_set_flg && diff_s > 1.0 && !imu_buffer.empty()) {
+  if (time_sync_en_ && !timediff_set_flg && diff_s > 1.0 && !imu_buffer_.empty()) {
     timediff_set_flg        = true;
-    timediff_lidar_wrt_imu_ = last_lidar_timestamp_.nanseconds() + static_cast<int64_t>(1.0e8) -
+    timediff_lidar_wrt_imu_ = last_lidar_timestamp_.nanoseconds() + static_cast<int64_t>(1.0e8) -
                               last_imu_timestamp_.nanoseconds();
     RCLCPP_INFO_STREAM(
         this->get_logger(),
@@ -421,7 +488,7 @@ void SPARKFastLIO2::livoxLiDARCallback(
   }
 
   PointCloudXYZI::Ptr ptr(new PointCloudXYZI());
-  preprocessor_->process(msg, ptr);
+  preprocessor_->process(*msg, ptr);
 
   lidar_buffer_.push_back(ptr);
   time_buffer_.push_back(msg_time.seconds());
@@ -449,8 +516,33 @@ void SPARKFastLIO2::imuCallback(const sensor_msgs::msg::Imu::ConstSharedPtr msg)
                            << " vs. received: " << stamp.nanoseconds() << " [ns]");
     imu_buffer_.clear();
     kf_for_preintegration_.reset();
+    if (!gravity_collection_done_) {
+      gravity_collection_started_ = false;
+      gravity_accel_sum_ = Zero3d;
+      gravity_accel_count_ = 0;
+    }
   }
   last_imu_timestamp_ = stamp;
+
+  // Gravity alignment: accumulate raw IMU accel during startup
+  if (enable_gravity_alignment_ && !gravity_collection_done_) {
+    if (!gravity_collection_started_) {
+      first_imu_stamp_for_gravity_ = stamp;
+      gravity_collection_started_ = true;
+    }
+    double elapsed = (stamp - first_imu_stamp_for_gravity_).seconds();
+    if (elapsed < imu_collection_duration_s_) {
+      const auto &a = msg->linear_acceleration;
+      gravity_accel_sum_ += V3D(a.x, a.y, a.z);
+      gravity_accel_count_++;
+    } else if (gravity_accel_count_ > 0) {
+      gravity_collection_done_ = true;
+      RCLCPP_INFO(get_logger(),
+                  "Gravity alignment: collected %d IMU samples over %.2f s",
+                  gravity_accel_count_,
+                  elapsed);
+    }
+  }
 
   if (kf_for_preintegration_.has_value()) {
     integrateIMU(*kf_for_preintegration_, *imu_input);
@@ -485,6 +577,8 @@ void SPARKFastLIO2::integrateIMU(esekfom::esekf<state_ikfom, 12, input_ikfom> &s
   auto integrated_state = imu_processor_->IntegrateIMU(imu_queue, state);
   const auto &stamp     = imu_queue[1].header.stamp;
   imu_queue.pop_front();
+
+  if (enable_gravity_alignment_ && !is_gravity_aligned_) return;
 
   integrated_state.pos = R_gravity_aligned_ * integrated_state.pos;
   integrated_state.rot = R_gravity_aligned_ * integrated_state.rot;
@@ -830,7 +924,9 @@ void SPARKFastLIO2::publishFrameWorld(
     if (cloud_to_be_saved_->size() > 0 && pcd_save_interval_ > 0 &&
         scan_wait_num >= pcd_save_interval_) {
       pcd_index_++;
-      std::string all_points_dir(std::string(ROOT_DIR) + "PCD/scans_" + std::to_string(pcd_index_) +
+      std::string pcd_dir = std::string(ROOT_DIR) + "PCD/";
+      std::filesystem::create_directories(pcd_dir);
+      std::string all_points_dir(pcd_dir + "scans_" + std::to_string(pcd_index_) +
                                  ".pcd");
       pcl::PCDWriter pcd_writer;
       std::cout << "Current scan saved to /PCD/ " << all_points_dir << std::endl;
@@ -876,6 +972,123 @@ void SPARKFastLIO2::publishFrame(
 
   pubCloud->publish(cloud_msg);
   publish_count_ -= PUBFRAME_PERIOD;
+}
+
+// Overloaded publishing functions that use a CloudPublishJob snapshot
+void SPARKFastLIO2::publishFrameWorld(
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubCloud,
+    const CloudPublishJob &job) {
+  PointCloudXYZI::Ptr laserCloudFullRes = job.cloud;
+
+  int size = laserCloudFullRes->points.size();
+  PointCloudXYZI::Ptr laserCloudWorld(new PointCloudXYZI(size, 1));
+  PointCloudXYZI::Ptr laserCloudTmp(new PointCloudXYZI(size, 1));
+
+  for (int i = 0; i < size; i++) {
+    if (viz_frame_ == "imu") {
+      pclPointBodyToWorld(&laserCloudFullRes->points[i], &laserCloudWorld->points[i], job.state);
+    } else if (viz_frame_ == "lidar") {
+      pclPointBodyToWorld(&laserCloudFullRes->points[i], &laserCloudTmp->points[i], job.state);
+      pclPointIMUToLiDAR(&laserCloudTmp->points[i], &laserCloudWorld->points[i], job.state);
+    } else if (viz_frame_ == "base") {
+      pclPointBodyToWorld(&laserCloudFullRes->points[i], &laserCloudTmp->points[i], job.state);
+      pclPointIMUToBase(&laserCloudTmp->points[i], &laserCloudWorld->points[i], job.state);
+    } else {
+      throw std::invalid_argument("Invalid visualization frame has been given");
+    }
+  }
+
+  sensor_msgs::msg::PointCloud2 cloud_msg;
+  pcl::toROSMsg(*laserCloudWorld, cloud_msg);
+  cloud_msg.header.stamp    = rclcpp::Time(job.lidar_end_time * 1e9);
+  cloud_msg.header.frame_id = map_frame_;
+
+  pubCloud->publish(cloud_msg);
+  publish_count_ -= PUBFRAME_PERIOD;
+
+  if (pcd_save_en_) {
+    // Use the full cloud for PCD saving (pcd_cloud if available, else job.cloud)
+    PointCloudXYZI::Ptr pcd_source = job.pcd_cloud ? job.pcd_cloud : job.cloud;
+    int nsize = pcd_source->points.size();
+    PointCloudXYZI::Ptr laserCloudWorld2(new PointCloudXYZI(nsize, 1));
+
+    for (int i = 0; i < nsize; i++) {
+      pclPointBodyToWorld(&pcd_source->points[i], &laserCloudWorld2->points[i], job.state);
+    }
+    if (pcd_save_interval_ > 0) {
+      *cloud_to_be_saved_ += *laserCloudWorld2;
+    }
+
+    static int scan_wait_num = 0;
+    scan_wait_num++;
+    if (cloud_to_be_saved_->size() > 0 && pcd_save_interval_ > 0 &&
+        scan_wait_num >= pcd_save_interval_) {
+      pcd_index_++;
+      std::string pcd_dir = std::string(ROOT_DIR) + "PCD/";
+      std::filesystem::create_directories(pcd_dir);
+      std::string all_points_dir(pcd_dir + "scans_" + std::to_string(pcd_index_) + ".pcd");
+      pcl::PCDWriter pcd_writer;
+      std::cout << "Current scan saved to /PCD/ " << all_points_dir << std::endl;
+      pcd_writer.writeBinary(all_points_dir, *cloud_to_be_saved_);
+      cloud_to_be_saved_->clear();
+      scan_wait_num = 0;
+    }
+  }
+}
+
+void SPARKFastLIO2::publishFrame(
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubCloud,
+    const std::string &frame, const CloudPublishJob &job) {
+  // publishFrame always uses the full undistorted cloud, so use pcd_cloud if dense=false
+  PointCloudXYZI::Ptr source = job.pcd_cloud ? job.pcd_cloud : job.cloud;
+  int size = source->points.size();
+  PointCloudXYZI::Ptr laserCloudTransformed(new PointCloudXYZI(size, 1));
+  sensor_msgs::msg::PointCloud2 cloud_msg;
+
+  if (frame == "lidar") {
+    for (int i = 0; i < size; i++) {
+      laserCloudTransformed->points[i] = source->points[i];
+    }
+    pcl::toROSMsg(*laserCloudTransformed, cloud_msg);
+    cloud_msg.header.stamp    = rclcpp::Time(job.lidar_end_time * 1e9);
+    cloud_msg.header.frame_id = lidar_frame_;
+  } else if (frame == "imu") {
+    for (int i = 0; i < size; i++) {
+      pclPointBodyLidarToIMU(&source->points[i], &laserCloudTransformed->points[i], job.state);
+    }
+    pcl::toROSMsg(*laserCloudTransformed, cloud_msg);
+    cloud_msg.header.stamp    = rclcpp::Time(job.lidar_end_time * 1e9);
+    cloud_msg.header.frame_id = imu_frame_;
+  } else if (frame == "base") {
+    for (int i = 0; i < size; i++) {
+      pclPointBodyLidarToBase(&source->points[i], &laserCloudTransformed->points[i]);
+    }
+    pcl::toROSMsg(*laserCloudTransformed, cloud_msg);
+    cloud_msg.header.stamp    = rclcpp::Time(job.lidar_end_time * 1e9);
+    cloud_msg.header.frame_id = base_frame_;
+  } else {
+    throw std::invalid_argument("Invalid frame has been given");
+  }
+
+  pubCloud->publish(cloud_msg);
+  publish_count_ -= PUBFRAME_PERIOD;
+}
+
+void SPARKFastLIO2::cloudPublishThreadFunc() {
+  while (true) {
+    CloudPublishJob job;
+    {
+      std::unique_lock<std::mutex> lk(cloud_pub_mutex_);
+      cloud_pub_cv_.wait(lk, [&] { return cloud_pub_job_.has_value() || cloud_pub_exit_.load(); });
+      if (cloud_pub_exit_.load() && !cloud_pub_job_.has_value()) return;
+      job = std::move(cloud_pub_job_.value());
+      cloud_pub_job_.reset();
+    }
+    publishFrameWorld(pub_cloud_full_, job);
+    if (job.scan_lidar_pub_en) publishFrame(pub_cloud_lidar_, "lidar", job);
+    if (job.scan_body_pub_en)  publishFrame(pub_cloud_body_, "imu", job);
+    if (job.scan_base_pub_en)  publishFrame(pub_cloud_base_, "base", job);
+  }
 }
 
 PoseStruct SPARKFastLIO2::transformPoseWrtLidarFrame(const state_ikfom &state) const {
@@ -992,12 +1205,6 @@ bool SPARKFastLIO2::syncPackages(MeasureGroup &meas, bool verbose) {
   return true;
 }
 
-bool SPARKFastLIO2::isMotionStopped(const V3D &acc_ref,
-                                    const V3D &acc_curr,
-                                    const double acc_diff_thr) {
-  return (acc_ref - acc_curr).norm() <= acc_diff_thr;
-}
-
 void SPARKFastLIO2::processLidarAndImu(MeasureGroup &Measures) {
   if (flg_first_scan_) {
     first_lidar_time_                = Measures.lidar_beg_time;
@@ -1026,24 +1233,6 @@ void SPARKFastLIO2::processLidarAndImu(MeasureGroup &Measures) {
   if (feats_undistort_->empty() || (feats_undistort_ == NULL)) {
     RCLCPP_WARN_STREAM(this->get_logger(), "No point, skip this scan!\n");
     return;
-  }
-
-  static int num_consecutive_moving_frames = 0;
-  if (enable_gravity_alignment_ && !is_gravity_aligned_ && !base_frame_.empty()) {
-    if (!flg_EKF_inited_) {
-      // Assume that it is stationary at the beginning.
-      mean_acc_stopped_ = Measures.getMeanAcc();
-    } else {
-      const auto &mean_acc = Measures.getMeanAcc();
-      if (isMotionStopped(mean_acc_stopped_, mean_acc, acc_diff_thr_)) {
-        RCLCPP_WARN_STREAM(
-            this->get_logger(),
-            "Waiting for motion to perform gravity alignment...now a robot has been stopped");
-        num_consecutive_moving_frames = 0;
-      } else {
-        num_consecutive_moving_frames = min(num_consecutive_moving_frames + 1, 100000);
-      }
-    }
   }
 
   flg_EKF_inited_ = (Measures.lidar_beg_time - first_lidar_time_) < INIT_TIME ? false : true;
@@ -1084,47 +1273,39 @@ void SPARKFastLIO2::processLidarAndImu(MeasureGroup &Measures) {
   kf_.update_iterated_dyn_share_modified(LASER_POINT_COV, solve_H_time);
 
   /***** Perform gravity alignment *****/
-  // NOTE(hlim): Introduce a delay using `num_moving_frames_thr_` to make sure
-  // the gravity vectors are sufficiently updated.
   if (enable_gravity_alignment_ && !is_gravity_aligned_ && !base_frame_.empty() &&
-      (num_consecutive_moving_frames > num_moving_frames_thr_)) {
-    static const auto &offset_R_I_B = lidar_R_wrt_base_ * latest_state_.offset_R_L_I.inverse();
+      gravity_collection_done_) {
+    // Average raw IMU accel (IMU frame), negate to get gravity direction
+    V3D avg_gravity_imu = -(gravity_accel_sum_ / static_cast<double>(gravity_accel_count_));
 
-    // NOTE(hlim): Here, we don't need to normalize the scale of vectors
-    V3D gravity_direction = kf_.get_x().grav;
-    if (global_gravity_directions_.size() < static_cast<size_t>(num_gravity_measurements_thr_)) {
-      {
-        std::stringstream ss;
-        ss << "Waiting for motion: " << global_gravity_directions_.size() << " / "
-           << num_gravity_measurements_thr_;
-        RCLCPP_INFO(this->get_logger(), "%s", ss.str().c_str());
-      }
+    // Transform IMU frame -> base frame
+    const M3D offset_R_I_B = lidar_R_wrt_base_ * latest_state_.offset_R_L_I.inverse();
+    V3D avg_gravity_base = offset_R_I_B * avg_gravity_imu;
 
-      global_gravity_directions_.push_back(offset_R_I_B * gravity_direction);
-    } else {
-      V3D avg_global_gravity_vec = Eigen::Vector3d::Zero();
-      for (const auto &gravity_vec : global_gravity_directions_) {
-        avg_global_gravity_vec += gravity_vec;
-      }
-      avg_global_gravity_vec /= global_gravity_directions_.size();
+    R_gravity_aligned_ = computeRelativeRotation(avg_gravity_base, g_base_);
 
-      R_gravity_aligned_ = computeRelativeRotation(avg_global_gravity_vec, g_base_);
+    // Zero yaw: transform heading from lidar frame to gravity-aligned odom frame
+    V3D heading_odom =
+        R_gravity_aligned_ * latest_state_.rot * latest_state_.offset_R_L_I * heading_lidar_;
 
-      {
-        std::stringstream ss;
-        ss << "Gravity alignment complete! `R_gravity_aligned`: " << R_gravity_aligned_;
-        RCLCPP_INFO(this->get_logger(), "%s", ss.str().c_str());
-      }
+    // Extract yaw from the heading projected onto the horizontal plane
+    double yaw = std::atan2(heading_odom.y(), heading_odom.x());
 
-      is_gravity_aligned_ = true;
+    // Rotate around gravity axis to zero the yaw
+    M3D R_yaw = Eigen::AngleAxisd(yaw, g_base_.normalized()).toRotationMatrix();
+    R_gravity_aligned_ = R_yaw * R_gravity_aligned_;
+
+    {
+      std::stringstream ss;
+      ss << "Gravity alignment complete! R_gravity_aligned: " << R_gravity_aligned_;
+      RCLCPP_INFO(this->get_logger(), "%s", ss.str().c_str());
     }
+
+    is_gravity_aligned_ = true;
   }
 
   latest_state_          = kf_.get_x();
   kf_for_preintegration_ = kf_;
-  // Update corrected rotation here
-  latest_state_.pos = R_gravity_aligned_ * latest_state_.pos;
-  latest_state_.rot = R_gravity_aligned_ * latest_state_.rot;
 
   if (enable_gravity_alignment_ && !is_gravity_aligned_ && !base_frame_.empty()) {
     RCLCPP_WARN(this->get_logger(),
@@ -1132,19 +1313,48 @@ void SPARKFastLIO2::processLidarAndImu(MeasureGroup &Measures) {
     return;
   }
 
+  // Map update uses unrotated state (consistent with EKF internal frame)
+  mapIncremental();
+
+  // Apply gravity alignment AFTER map update, for publishing only
+  latest_state_.pos = R_gravity_aligned_ * latest_state_.pos;
+  latest_state_.rot = R_gravity_aligned_ * latest_state_.rot;
+
   /******* Publish topics *******/
   const auto stamp = rclcpp::Time(lidar_end_time_ * 1e9);
   publishOdometry(latest_state_, stamp);
-  mapIncremental();
 
   if (path_en_) {
     publishPath(latest_state_);
   }
   if (scan_pub_en_) {
-    publishFrameWorld(pub_cloud_full_);
-    if (scan_lidar_pub_en_) publishFrame(pub_cloud_lidar_, "lidar");
-    if (scan_body_pub_en_) publishFrame(pub_cloud_body_, "imu");
-    if (scan_base_pub_en_) publishFrame(pub_cloud_base_, "base");
+    CloudPublishJob job;
+    job.cloud = std::make_shared<PointCloudXYZI>(
+        dense_pub_en_ ? *cloud_undistort_ : *feats_down_body_);
+    // If PCD saving is enabled and we're not publishing dense, we still need the full cloud
+    if (pcd_save_en_ && !dense_pub_en_) {
+      job.pcd_cloud = std::make_shared<PointCloudXYZI>(*cloud_undistort_);
+    }
+    // publishFrame always uses cloud_undistort_ — provide it via pcd_cloud when not dense
+    if (!dense_pub_en_ && (scan_lidar_pub_en_ || scan_body_pub_en_ || scan_base_pub_en_)) {
+      if (!job.pcd_cloud) {
+        job.pcd_cloud = std::make_shared<PointCloudXYZI>(*cloud_undistort_);
+      }
+    }
+    job.state             = latest_state_;
+    job.lidar_end_time    = lidar_end_time_;
+    job.dense             = dense_pub_en_;
+    job.scan_lidar_pub_en = scan_lidar_pub_en_;
+    job.scan_body_pub_en  = scan_body_pub_en_;
+    job.scan_base_pub_en  = scan_base_pub_en_;
+    {
+      std::lock_guard<std::mutex> lk(cloud_pub_mutex_);
+      if (verbose_ && cloud_pub_job_.has_value()) {
+        RCLCPP_WARN(get_logger(), "Cloud publishing thread busy, dropping previous frame");
+      }
+      cloud_pub_job_ = std::move(job);
+    }
+    cloud_pub_cv_.notify_one();
   }
 }
 }  // namespace spark_fast_lio
