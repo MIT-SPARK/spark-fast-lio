@@ -1,5 +1,9 @@
 #include "preprocess.h"
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
 #define RETURN0 0x00
 #define RETURN0AND1 0x10
 
@@ -403,6 +407,19 @@ void Preprocess::velodyne_handler(const sensor_msgs::msg::PointCloud2 &msg) {
   pcl::fromROSMsg(msg, pl_orig);
   int plsize = pl_orig.points.size();
   if (plsize == 0) return;
+
+  float min_time = std::numeric_limits<float>::infinity();
+  for (const auto & point : pl_orig.points) {
+    if (std::isfinite(point.time)) {
+      min_time = std::min(min_time, point.time);
+    }
+  }
+  if (std::isfinite(min_time) && min_time < 0.0f) {
+    for (auto & point : pl_orig.points) {
+      point.time -= min_time;
+    }
+  }
+
   pl_surf.reserve(plsize);
 
   /*** These variables only works when no point timestamps given ***/
