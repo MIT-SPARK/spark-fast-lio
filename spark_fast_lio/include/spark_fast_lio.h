@@ -310,6 +310,12 @@ class SPARKFastLIO2 : public rclcpp::Node {
   V3D g_base_;
   V3D mean_acc_stopped_;
   V3D position_last_;
+  // Most recent gyro reading, used to fill the odometry twist. Written from
+  // the IMU callback and read while publishing, which also happens on the
+  // LiDAR thread, so it carries its own mutex. It cannot share buffer_mutex_:
+  // the IMU callback already holds that one when it reaches the publish path.
+  V3D latest_gyro_imu_ = V3D::Zero();
+  std::mutex gyro_mutex_;
   V3D lidar_T_wrt_imu_;
   M3D lidar_R_wrt_imu_;
   M3D R_gravity_aligned_;
