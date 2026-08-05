@@ -437,6 +437,10 @@ void SPARKFastLIO2::imuCallback(const sensor_msgs::msg::Imu::ConstSharedPtr msg)
   std::lock_guard<std::mutex> lk(buffer_mutex_);
 
   auto imu_input = std::make_shared<sensor_msgs::msg::Imu>(*msg);
+  {
+    std::lock_guard<std::mutex> gyro_lk(gyro_mutex_);
+    latest_gyro_imu_ << msg->angular_velocity.x, msg->angular_velocity.y, msg->angular_velocity.z;
+  }
   if (time_sync_en_ && std::abs(timediff_lidar_wrt_imu_) > static_cast<int64_t>(1.0e8)) {
     stamp += rclcpp::Duration::from_nanoseconds(timediff_lidar_wrt_imu_);
     imu_input->header.stamp = stamp;
@@ -724,6 +728,40 @@ void SPARKFastLIO2::publishOdometry(const state_ikfom &state, const rclcpp::Time
   odomAftMapped_.header.stamp    = stamp;
 
   setPoseStamp(state, odomAftMapped_.pose, viz_frame_);  // our template function
+
+  // Fill the twist, which nav_msgs/Odometry defines in child_frame_id. The
+  // filter state carries the velocity of the IMU in the world frame, so the
+  // output frame's velocity needs the lever arm between the two: a body
+  // rotating at omega moves a point offset by r at omega x r on top of the
+  // IMU's own velocity. R_I_output and r_I_output are that offset, the pose
+  // of the output frame expressed in the IMU frame.
+  M3D R_I_output = M3D::Identity();
+  V3D r_I_output = V3D::Zero();
+  if (viz_frame_ == "lidar") {
+    R_I_output = state.offset_R_L_I.toRotationMatrix();
+    r_I_output = state.offset_T_L_I;
+  } else if (viz_frame_ == "base") {
+    R_I_output = state.offset_R_L_I.toRotationMatrix() * lidar_R_wrt_base_.inverse();
+    r_I_output = -R_I_output * lidar_T_wrt_base_ + state.offset_T_L_I;
+  }
+  V3D gyro_imu;
+  {
+    std::lock_guard<std::mutex> gyro_lk(gyro_mutex_);
+    gyro_imu = latest_gyro_imu_;
+  }
+  const M3D R_W_I             = R_gravity_aligned_ * state.rot.toRotationMatrix();
+  const M3D R_W_output        = R_W_I * R_I_output;
+  const V3D omega_I           = gyro_imu - state.bg;
+  const V3D velocity_W_output = R_gravity_aligned_ * state.vel + R_W_I * omega_I.cross(r_I_output);
+  const V3D velocity_output   = R_W_output.transpose() * velocity_W_output;
+  const V3D omega_output      = R_I_output.transpose() * omega_I;
+
+  odomAftMapped_.twist.twist.linear.x  = velocity_output.x();
+  odomAftMapped_.twist.twist.linear.y  = velocity_output.y();
+  odomAftMapped_.twist.twist.linear.z  = velocity_output.z();
+  odomAftMapped_.twist.twist.angular.x = omega_output.x();
+  odomAftMapped_.twist.twist.angular.y = omega_output.y();
+  odomAftMapped_.twist.twist.angular.z = omega_output.z();
 
   if (viz_frame_ == "lidar") {
     odomAftMapped_.child_frame_id = lidar_frame_;
