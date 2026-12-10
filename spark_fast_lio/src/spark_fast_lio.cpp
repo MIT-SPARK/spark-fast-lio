@@ -95,9 +95,9 @@ SPARKFastLIO2::SPARKFastLIO2(const rclcpp::NodeOptions &options)
 
 #if defined(LIVOX_ROS_DRIVER_FOUND) && LIVOX_ROS_DRIVER_FOUND
   sub_lidar_livox_ = create_subscription<livox_ros_driver2::msg::CustomMsg>(
-      "lidar",
+      "livox",
       lidar_qos,
-      std::bind(&SPARKFastLIO2::livoxLidarCallback, this, std::placeholders::_1));
+      std::bind(&SPARKFastLIO2::livoxLiDARCallback, this, std::placeholders::_1));
 #endif
   auto imu_qos = rclcpp::SensorDataQoS();
   sub_imu_ = create_subscription<sensor_msgs::msg::Imu>(
@@ -388,9 +388,9 @@ void SPARKFastLIO2::standardLiDARCallback(const sensor_msgs::msg::PointCloud2 &m
   sig_buffer_.notify_all();
 }
 
-#if defined(LIVOXROS_DRIVER_FOUND) && LIVOX_ROS_DRIVER_FOUND
+#if defined(LIVOX_ROS_DRIVER_FOUND) && LIVOX_ROS_DRIVER_FOUND
 void SPARKFastLIO2::livoxLiDARCallback(
-    const livox_ros_driver2::msg::CustomMsg::ConstSharedPtr msg) {
+    const livox_ros_driver2::msg::CustomMsg &msg) {
   static bool timediff_set_flg = false;
 
   std::lock_guard<std::mutex> lk(buffer_mutex_);
@@ -411,9 +411,9 @@ void SPARKFastLIO2::livoxLiDARCallback(
                            << ", lidar header time: " << last_lidar_timestamp_.nanoseconds());
   }
 
-  if (time_sync_en_ && !timediff_set_flg && diff_s > 1.0 && !imu_buffer.empty()) {
+  if (time_sync_en_ && !timediff_set_flg && diff_s > 1.0 && !imu_buffer_.empty()) {
     timediff_set_flg        = true;
-    timediff_lidar_wrt_imu_ = last_lidar_timestamp_.nanseconds() + static_cast<int64_t>(1.0e8) -
+    timediff_lidar_wrt_imu_ = last_lidar_timestamp_.nanoseconds() + static_cast<int64_t>(1.0e8) -
                               last_imu_timestamp_.nanoseconds();
     RCLCPP_INFO_STREAM(
         this->get_logger(),

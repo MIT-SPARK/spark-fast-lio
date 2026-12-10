@@ -78,7 +78,7 @@ class SPARKFastLIO2 : public rclcpp::Node {
   void standardLiDARCallback(const sensor_msgs::msg::PointCloud2 &msg);
 
 #if defined(LIVOX_ROS_DRIVER_FOUND) && LIVOX_ROS_DRIVER_FOUND
-  void livoxLiDARCallback(const livox_ros_driver2::msg::CustomMsg::ConstSharedPtr msg);
+  void livoxLiDARCallback(const livox_ros_driver2::msg::CustomMsg &msg);
 #endif
 
   void imuCallback(const sensor_msgs::msg::Imu::ConstSharedPtr msg);
